@@ -1,0 +1,222 @@
+---
+# Namespace — keep observability tooling isolated from app workloads.
+# If you're deploying into an existing namespace, remove this and
+# update the namespace field below.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
+
+---
+# Secret — MONGO_URI lives here, not in the Deployment or ConfigMap.
+# In production, populate this via External Secrets Operator or
+# AWS Secrets Manager + the ESO controller rather than kubectl apply.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mongo-eks-exporter-secret
+  namespace: monitoring
+type: Opaque
+stringData:
+  # Replace with your actual connection string.
+  # For an Atlas cluster: mongodb+srv://user:pass@cluster.mongodb.net/
+  # For a self-managed RS:  mongodb://user:pass@mongo-0:27017,mongo-1:27017/?replicaSet=rs0
+  MONGO_URI: "mongodb://exporter:changeme@mongo-headless:27017/?replicaSet=rs0&authSource=admin"
+
+---
+# ServiceAccount with minimal RBAC — only needs to read pods and nodes
+# so it can enrich metrics with pod/node identity labels.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mongo-eks-exporter
+  namespace: monitoring
+  annotations:
+    # If using IRSA (IAM Roles for Service Accounts) on EKS, set
+    # your role ARN here.  This exporter doesn't need AWS API access
+    # unless you're reading from DocumentDB.
+    # eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT:role/mongo-exporter
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mongo-eks-exporter
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "nodes"]
+    verbs: ["get", "list"]
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mongo-eks-exporter
+subjects:
+  - kind: ServiceAccount
+    name: mongo-eks-exporter
+    namespace: monitoring
+roleRef:
+  kind: ClusterRole
+  name: mongo-eks-exporter
+  apiGroup: rbac.authorization.k8s.io
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mongo-eks-exporter
+  namespace: monitoring
+  labels:
+    app: mongo-eks-exporter
+    component: observability
+spec:
+  replicas: 1   # One exporter per replica set is enough — it reads
+                # rs status from the primary.
+  selector:
+    matchLabels:
+      app: mongo-eks-exporter
+  template:
+    metadata:
+      labels:
+        app: mongo-eks-exporter
+        component: observability
+      annotations:
+        # Prometheus will scrape this pod directly if you're not
+        # using the ServiceMonitor CRD (kube-prometheus-stack).
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9216"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: mongo-eks-exporter
+
+      # Prefer scheduling on a different node than the MongoDB pods
+      # so a node failure doesn't take out both.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 50
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: mongodb
+                topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name: exporter
+          image: ghcr.io/rajuapex/mongo-eks-exporter:latest
+          imagePullPolicy: Always
+          ports:
+            - name: metrics
+              containerPort: 9216
+              protocol: TCP
+
+          env:
+            - name: MONGO_URI
+              valueFrom:
+                secretKeyRef:
+                  name: mongo-eks-exporter-secret
+                  key: MONGO_URI
+
+            # Downward API — gives the exporter its own pod identity
+            # so every metric is labeled with pod/namespace/node.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: CLUSTER_NAME
+              value: "prod-eks-cluster"   # or read from a ConfigMap
+
+            - name: SCRAPE_INTERVAL_SECONDS
+              value: "30"
+            - name: SLOW_QUERY_THRESHOLD_MS
+              value: "100"
+            - name: LOG_SLOW_QUERIES
+              value: "true"
+
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "200m"
+              memory: "128Mi"
+
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: 9216
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: 9216
+            initialDelaySeconds: 10
+            periodSeconds: 15
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+
+---
+# Service — exposes the metrics port for Prometheus to scrape.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongo-eks-exporter
+  namespace: monitoring
+  labels:
+    app: mongo-eks-exporter
+    component: observability
+spec:
+  selector:
+    app: mongo-eks-exporter
+  ports:
+    - name: metrics
+      port: 9216
+      targetPort: metrics
+      protocol: TCP
+  type: ClusterIP
+
+---
+# ServiceMonitor — if you're running kube-prometheus-stack (Prometheus
+# Operator), this tells it to scrape our Service automatically.
+# Remove this if you're using annotation-based scraping instead.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: mongo-eks-exporter
+  namespace: monitoring
+  labels:
+    app: mongo-eks-exporter
+    # This label must match your Prometheus Operator's serviceMonitorSelector.
+    # Check with: kubectl get prometheus -n monitoring -o yaml | grep serviceMonitorSelector
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app: mongo-eks-exporter
+  endpoints:
+    - port: metrics
+      interval: 30s
+      scrapeTimeout: 10s
+      path: /metrics

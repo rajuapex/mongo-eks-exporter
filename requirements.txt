@@ -1,0 +1,4 @@
+pymongo==4.7.2
+prometheus-client==0.20.0
+kubernetes==29.0.0
+dnspython==2.6.1      # needed for mongodb+srv:// URI resolution
